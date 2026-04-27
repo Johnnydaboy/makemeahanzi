@@ -27,6 +27,86 @@ See the Sources section and the
 [COPYING](https://github.com/skishore/makemeahanzi/blob/master/COPYING)
 file for more information.
 
+### AI Etymology Generation
+
+`dictionary_ai.py` generates `dictionary_ai.txt` from `dictionary.txt` by
+calling an OpenAI-compatible `/v1/chat/completions` endpoint and asking it to
+return a validated `etymology` object with an extra `ai` explanation. This is
+intended to work with local servers such as llama.cpp as well as hosted
+OpenAI-compatible APIs.
+
+The response parser also strips common reasoning wrappers before JSON
+validation, including Qwen `<think>...</think>` output and Gemma thought
+channel prefixes when the final answer is returned in the same text stream.
+
+The script validates:
+
+- every input line from `dictionary.txt`
+- every model response before it is written
+- any existing `dictionary_ai.txt` before resuming
+- that `dictionary_ai.txt` stays a one-to-one, in-order match for `dictionary.txt`
+
+If an existing `dictionary_ai.txt` contains duplicate characters, missing
+characters, stale rows, or rows in the wrong order, a normal generation run
+reuses the valid rows it can salvage, rewrites the file in `dictionary.txt`
+order, and asks the model only for the missing characters.
+
+For `pictophonetic` rows, generated output uses the same fields as
+`dictionary.txt` plus an `ai` summary. For example:
+
+    "etymology":{"type":"pictophonetic","phonetic":"吾","semantic":"齒","hint":"teeth","ai":"..."}
+
+If a row already has etymology data, the existing structured fields are
+preserved and the script adds or repairs only what is missing. If a row has no
+etymology data at all, the model is asked to generate a complete etymology
+object for that character.
+
+To configure a run:
+
+1. Edit `dictionary_ai.cfg` and set `[api] endpoint` and `model`.
+2. Optionally add `[api2] endpoint` and `model` to enable a second concurrent
+   worker against a second OpenAI-compatible endpoint. If `[api2]` is blank or
+   omitted, the script stays on a single worker.
+3. Leave `api_key` blank for local servers that do not require authentication.
+4. `response_format_type = json_object` asks the endpoint for JSON-only output.
+5. Additional `[generation]` keys such as `top_p`, `top_k`, `min_p`,
+   `presence_penalty`, and `repetition_penalty` are forwarded to the request body.
+6. Each API section can also set its own `extra_body_json` for endpoint-specific
+   request overrides.
+7. If the model thinks before answering, set `max_tokens` high enough to cover
+   both hidden reasoning and the final JSON. `thinking_budget_tokens` is only
+   needed if you want to cap reasoning explicitly.
+8. Adjust other `[generation]` settings such as `resume`, `max_retries`, or
+   `sleep_seconds` if needed.
+
+Transient HTTP `5xx` responses are retried automatically with backoff delays of
+1 minute, 5 minutes, and 20 minutes before the script gives up.
+
+Example optional second endpoint:
+
+    [api2]
+    endpoint = http://127.0.0.1:8081/v1/chat/completions
+    model = Qwen_Qwen3.6-35B-A3B
+    api_key =
+    extra_body_json =
+
+Install and run:
+
+    python3 -m venv .venv
+    . .venv/bin/activate
+    pip install -r requirements-dictionary-ai.txt
+    python dictionary_ai.py --validate-only
+    python dictionary_ai.py
+
+Useful flags:
+
+- `--validate-only` validates `dictionary.txt` and any existing output without
+  calling the model, and fails if `dictionary_ai.txt` is not a complete
+  one-to-one match for `dictionary.txt`.
+- `--limit N` processes a smaller batch for testing.
+- `--overwrite-output` restarts `dictionary_ai.txt` instead of resuming.
+- `--start-line N` chooses the starting row when creating a fresh output file.
+
 ### Sources
 
 - dictionary.txt is derived from data from

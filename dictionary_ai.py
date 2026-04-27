@@ -12,7 +12,7 @@ import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any, Literal, Union
+from typing import Annotated, Any, Literal, Sequence, Union
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -189,9 +189,62 @@ class Settings:
 
 
 @dataclass(frozen=True)
-class ValidationSummary:
-    total_rows: int
+class InputRow:
+    sequence_index: int
+    line_number: int
+    entry: InputDictionaryEntry
+
+
+@dataclass(frozen=True)
+class InputData:
+    rows: tuple[InputRow, ...]
     rows_missing_etymology: int
+
+    @property
+    def total_rows(self) -> int:
+        return len(self.rows)
+
+
+@dataclass(frozen=True)
+class OutputRowIssue:
+    line_number: int
+    character: str
+
+
+@dataclass(frozen=True)
+class OutputAudit:
+    input_row_count: int
+    total_rows: int
+    reusable_rows: dict[int, str]
+    missing_sequence_indices: tuple[int, ...]
+    duplicate_rows: tuple[OutputRowIssue, ...]
+    extra_rows: tuple[OutputRowIssue, ...]
+    out_of_order_rows: tuple[OutputRowIssue, ...]
+    stale_rows: tuple[OutputRowIssue, ...]
+    prefix_rows: int
+
+    @property
+    def reusable_count(self) -> int:
+        return len(self.reusable_rows)
+
+    @property
+    def missing_count(self) -> int:
+        return len(self.missing_sequence_indices)
+
+    @property
+    def is_exact_match(self) -> bool:
+        return self.total_rows == self.input_row_count and self.prefix_rows == self.input_row_count
+
+    @property
+    def is_append_safe_prefix(self) -> bool:
+        return self.total_rows < self.input_row_count and self.prefix_rows == self.total_rows
+
+
+@dataclass(frozen=True)
+class GenerationPlan:
+    rewrite_output: bool
+    skip_rows: int
+    audit: OutputAudit | None = None
 
 
 @dataclass(frozen=True)
@@ -507,9 +560,10 @@ def build_output_record_dict(
     return record
 
 
-def validate_input_file(path: Path) -> ValidationSummary:
-    total_rows = 0
+def load_input_data(path: Path) -> InputData:
+    rows: list[InputRow] = []
     rows_missing_etymology = 0
+    seen_characters: dict[str, int] = {}
 
     with path.open("r", encoding="utf-8") as handle:
         for line_number, raw_line in enumerate(handle, start=1):
@@ -520,29 +574,121 @@ def validate_input_file(path: Path) -> ValidationSummary:
                 entry = InputDictionaryEntry.model_validate_json(stripped)
             except ValidationError as exc:
                 fail(f"Input validation failed on line {line_number} of {path}: {exc}")
-            total_rows += 1
+            previous_line = seen_characters.get(entry.character)
+            if previous_line is not None:
+                fail(
+                    "Input validation failed because dictionary.txt is not unique by "
+                    f"character: {entry.character!r} appears on lines {previous_line} "
+                    f"and {line_number} of {path}."
+                )
+            seen_characters[entry.character] = line_number
+            rows.append(
+                InputRow(
+                    sequence_index=len(rows),
+                    line_number=line_number,
+                    entry=entry,
+                )
+            )
             if entry.etymology is None:
                 rows_missing_etymology += 1
 
-    return ValidationSummary(
-        total_rows=total_rows,
-        rows_missing_etymology=rows_missing_etymology,
+    return InputData(rows=tuple(rows), rows_missing_etymology=rows_missing_etymology)
+
+
+def normalized_output_record_dict(
+    input_row: InputRow, output_entry: OutputDictionaryEntry
+) -> dict[str, Any]:
+    normalized_entry = build_output_record(
+        input_row.entry,
+        merge_etymology(input_row.entry.etymology, output_entry.etymology),
     )
+    return build_output_record_dict(normalized_entry, input_row.entry)
 
 
-def validate_output_file(path: Path) -> int:
-    row_count = 0
+def validate_output_file(path: Path, input_data: InputData) -> OutputAudit:
+    input_rows_by_character = {
+        row.entry.character: row for row in input_data.rows
+    }
+    reusable_rows: dict[int, str] = {}
+    duplicate_rows: list[OutputRowIssue] = []
+    extra_rows: list[OutputRowIssue] = []
+    out_of_order_rows: list[OutputRowIssue] = []
+    stale_rows: list[OutputRowIssue] = []
+    seen_characters: set[str] = set()
+    total_rows = 0
+    prefix_rows = 0
+
     with path.open("r", encoding="utf-8") as handle:
         for line_number, raw_line in enumerate(handle, start=1):
             stripped = raw_line.strip()
             if not stripped:
                 continue
             try:
-                OutputDictionaryEntry.model_validate_json(stripped)
+                raw_payload = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                fail(f"Output validation failed on line {line_number} of {path}: {exc}")
+            try:
+                output_entry = OutputDictionaryEntry.model_validate_json(stripped)
             except ValidationError as exc:
                 fail(f"Output validation failed on line {line_number} of {path}: {exc}")
-            row_count += 1
-    return row_count
+
+            output_row_index = total_rows
+            total_rows += 1
+            input_row = input_rows_by_character.get(output_entry.character)
+            if input_row is None:
+                extra_rows.append(
+                    OutputRowIssue(line_number=line_number, character=output_entry.character)
+                )
+                continue
+
+            normalized_payload = normalized_output_record_dict(input_row, output_entry)
+            in_sync = raw_payload == normalized_payload
+            if not in_sync:
+                stale_rows.append(
+                    OutputRowIssue(line_number=line_number, character=output_entry.character)
+                )
+
+            if output_entry.character in seen_characters:
+                duplicate_rows.append(
+                    OutputRowIssue(line_number=line_number, character=output_entry.character)
+                )
+                continue
+
+            seen_characters.add(output_entry.character)
+            reusable_rows[input_row.sequence_index] = json.dumps(
+                normalized_payload,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+
+            if input_row.sequence_index != output_row_index:
+                out_of_order_rows.append(
+                    OutputRowIssue(line_number=line_number, character=output_entry.character)
+                )
+
+            if (
+                prefix_rows == output_row_index
+                and input_row.sequence_index == output_row_index
+                and in_sync
+            ):
+                prefix_rows += 1
+
+    missing_sequence_indices = tuple(
+        row.sequence_index
+        for row in input_data.rows
+        if row.sequence_index not in reusable_rows
+    )
+    return OutputAudit(
+        input_row_count=input_data.total_rows,
+        total_rows=total_rows,
+        reusable_rows=reusable_rows,
+        missing_sequence_indices=missing_sequence_indices,
+        duplicate_rows=tuple(duplicate_rows),
+        extra_rows=tuple(extra_rows),
+        out_of_order_rows=tuple(out_of_order_rows),
+        stale_rows=tuple(stale_rows),
+        prefix_rows=prefix_rows,
+    )
 
 
 def join_text_fragments(value: Any) -> str:
@@ -928,30 +1074,19 @@ def generate_etymology(
 
 
 def build_generation_tasks(
-    input_file: Path, skip_rows: int, limit: int | None
+    input_rows: Sequence[InputRow], skip_rows: int, limit: int | None
 ) -> list[GenerationTask]:
     tasks: list[GenerationTask] = []
-    valid_row_index = 0
-
-    with input_file.open("r", encoding="utf-8") as input_handle:
-        for line_number, raw_line in enumerate(input_handle, start=1):
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-
-            valid_row_index += 1
-            if valid_row_index <= skip_rows:
-                continue
-            if limit is not None and len(tasks) >= limit:
-                break
-
-            tasks.append(
-                GenerationTask(
-                    sequence_index=len(tasks),
-                    line_number=line_number,
-                    entry=InputDictionaryEntry.model_validate_json(stripped),
-                )
+    for input_row in input_rows[skip_rows:]:
+        if limit is not None and len(tasks) >= limit:
+            break
+        tasks.append(
+            GenerationTask(
+                sequence_index=input_row.sequence_index,
+                line_number=input_row.line_number,
+                entry=input_row.entry,
             )
+        )
 
     return tasks
 
@@ -969,75 +1104,290 @@ def generate_output_row(
 
 def log_progress(
     processed_this_run: int,
-    skip_rows: int,
-    summary: ValidationSummary,
+    already_resolved_rows: int,
+    total_rows: int,
     line_number: int,
     log_every: int,
 ) -> None:
-    absolute_processed = skip_rows + processed_this_run
+    absolute_processed = already_resolved_rows + processed_this_run
     if (
         processed_this_run == 1
-        or absolute_processed == summary.total_rows
+        or absolute_processed == total_rows
         or processed_this_run % log_every == 0
     ):
         log(
-            f"Processed {absolute_processed}/{summary.total_rows} rows "
+            f"Processed {absolute_processed}/{total_rows} rows "
             f"(latest input line {line_number})."
         )
 
 
+def format_issue_examples(issues: Sequence[OutputRowIssue]) -> str:
+    if not issues:
+        return ""
+    sample = ", ".join(f"{issue.character}@{issue.line_number}" for issue in issues[:5])
+    remaining = len(issues) - 5
+    if remaining > 0:
+        sample += f", +{remaining} more"
+    return sample
+
+
+def format_character_examples(characters: Sequence[str]) -> str:
+    if not characters:
+        return ""
+    sample = ", ".join(characters[:5])
+    remaining = len(characters) - 5
+    if remaining > 0:
+        sample += f", +{remaining} more"
+    return sample
+
+
+def describe_output_audit(
+    path: Path,
+    input_file: Path,
+    input_data: InputData,
+    audit: OutputAudit,
+) -> str:
+    details = [f"reusable rows: {audit.reusable_count}/{input_data.total_rows}"]
+    if audit.missing_count:
+        missing_characters = [
+            input_data.rows[index].entry.character for index in audit.missing_sequence_indices
+        ]
+        details.append(
+            "missing characters: "
+            f"{audit.missing_count} ({format_character_examples(missing_characters)})"
+        )
+    if audit.duplicate_rows:
+        details.append(
+            "duplicate output rows: "
+            f"{len(audit.duplicate_rows)} ({format_issue_examples(audit.duplicate_rows)})"
+        )
+    if audit.extra_rows:
+        details.append(
+            "extra output rows: "
+            f"{len(audit.extra_rows)} ({format_issue_examples(audit.extra_rows)})"
+        )
+    if audit.out_of_order_rows:
+        details.append(
+            "out-of-order rows: "
+            f"{len(audit.out_of_order_rows)} ({format_issue_examples(audit.out_of_order_rows)})"
+        )
+    if audit.stale_rows:
+        details.append(
+            "rows needing normalization: "
+            f"{len(audit.stale_rows)} ({format_issue_examples(audit.stale_rows)})"
+        )
+    return f"{path} is not a one-to-one match for {input_file}: " + "; ".join(details) + "."
+
+
 def run_validation_only(settings: Settings) -> None:
-    summary = validate_input_file(settings.input_file)
+    input_data = load_input_data(settings.input_file)
     log(
-        f"Validated {summary.total_rows} input rows from {settings.input_file}. "
-        f"Rows missing etymology: {summary.rows_missing_etymology}."
+        f"Validated {input_data.total_rows} input rows from {settings.input_file}. "
+        f"Rows missing etymology: {input_data.rows_missing_etymology}."
     )
-    if settings.output_file.exists():
-        row_count = validate_output_file(settings.output_file)
-        log(f"Validated {row_count} existing output rows from {settings.output_file}.")
+    if not settings.output_file.exists():
+        return
+
+    audit = validate_output_file(settings.output_file, input_data)
+    if not audit.is_exact_match:
+        fail(describe_output_audit(settings.output_file, settings.input_file, input_data, audit))
+    log(
+        f"Validated {audit.total_rows} existing output rows from {settings.output_file}; "
+        "the file is a one-to-one match for dictionary.txt."
+    )
 
 
-def prepare_resume_offset(
-    settings: Settings, overwrite_output: bool, start_line: int
-) -> int:
+def prepare_generation_plan(
+    settings: Settings,
+    input_data: InputData,
+    overwrite_output: bool,
+    start_line: int,
+    limit: int | None,
+) -> GenerationPlan:
     if overwrite_output:
-        return max(0, start_line - 1)
+        return GenerationPlan(rewrite_output=False, skip_rows=max(0, start_line - 1))
 
     if settings.output_file.exists():
-        if settings.resume:
-            row_count = validate_output_file(settings.output_file)
-            if start_line > 1:
-                log(
-                    "--start-line is ignored while resuming an existing output file; "
-                    f"continuing from row {row_count + 1}."
+        if not settings.resume:
+            fail(
+                f"{settings.output_file} already exists. Use --overwrite-output or enable "
+                "resume."
+            )
+
+        audit = validate_output_file(settings.output_file, input_data)
+        if start_line > 1:
+            log(
+                "--start-line is ignored while resuming an existing output file; "
+                f"continuing from row {audit.total_rows + 1}."
+            )
+
+        if audit.is_exact_match or audit.is_append_safe_prefix:
+            log(f"Resuming from {audit.total_rows} existing output row(s).")
+            return GenerationPlan(rewrite_output=False, skip_rows=audit.total_rows, audit=audit)
+
+        if limit is not None and audit.missing_count > limit:
+            fail(
+                "--limit is smaller than the number of missing rows required to repair "
+                f"{settings.output_file}. Missing rows: {audit.missing_count}."
+            )
+
+        log(
+            "Repairing existing output before continuing: "
+            f"reusing {audit.reusable_count}/{input_data.total_rows} row(s), "
+            f"regenerating {audit.missing_count} missing row(s), "
+            f"dropping {len(audit.duplicate_rows)} duplicate row(s), "
+            f"{len(audit.extra_rows)} extra row(s), "
+            f"reordering {len(audit.out_of_order_rows)} row(s), and "
+            f"normalizing {len(audit.stale_rows)} row(s)."
+        )
+        return GenerationPlan(rewrite_output=True, skip_rows=0, audit=audit)
+
+    return GenerationPlan(rewrite_output=False, skip_rows=max(0, start_line - 1))
+
+
+def build_missing_generation_tasks(
+    input_rows: Sequence[InputRow], missing_sequence_indices: Sequence[int]
+) -> list[GenerationTask]:
+    return [
+        GenerationTask(
+            sequence_index=input_rows[index].sequence_index,
+            line_number=input_rows[index].line_number,
+            entry=input_rows[index].entry,
+        )
+        for index in missing_sequence_indices
+    ]
+
+
+def write_reconciled_output(
+    output_file: Path,
+    input_rows: Sequence[InputRow],
+    reusable_rows: dict[int, str],
+    generated_rows: dict[int, str],
+) -> None:
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    temp_file = output_file.with_name(output_file.name + ".tmp")
+    with temp_file.open("w", encoding="utf-8", newline="\n") as output_handle:
+        for input_row in input_rows:
+            serialized = generated_rows.get(input_row.sequence_index)
+            if serialized is None:
+                serialized = reusable_rows.get(input_row.sequence_index)
+            if serialized is None:
+                fail(
+                    "Cannot write reconciled output because input line "
+                    f"{input_row.line_number} ({input_row.entry.character}) has no "
+                    "reusable or generated row."
                 )
-            log(f"Resuming from {row_count} existing output row(s).")
-            return row_count
-        fail(
-            f"{settings.output_file} already exists. Use --overwrite-output or enable resume."
+            output_handle.write(serialized + "\n")
+    temp_file.replace(output_file)
+
+
+def run_rewrite_generation(
+    settings: Settings,
+    input_data: InputData,
+    audit: OutputAudit,
+) -> None:
+    tasks = build_missing_generation_tasks(input_data.rows, audit.missing_sequence_indices)
+    generated_rows: dict[int, str] = {}
+
+    if tasks:
+        log(
+            f"Using {len(settings.api_targets)} API target(s): "
+            + ", ".join(f"{target.name}={target.model}" for target in settings.api_targets)
         )
 
-    return max(0, start_line - 1)
+    processed_this_run = 0
+    with ThreadPoolExecutor(
+        max_workers=len(settings.api_targets),
+        thread_name_prefix="dictionary-ai",
+    ) as executor:
+        in_flight: dict[Future[str], tuple[GenerationTask, APITarget]] = {}
+        next_submit_index = 0
+        first_failure: tuple[int, RuntimeError] | None = None
+
+        def submit_next_task(target: APITarget) -> None:
+            nonlocal next_submit_index
+            if first_failure is not None or next_submit_index >= len(tasks):
+                return
+            task = tasks[next_submit_index]
+            future = executor.submit(generate_output_row, settings, target, task)
+            in_flight[future] = (task, target)
+            next_submit_index += 1
+
+        for target in settings.api_targets:
+            submit_next_task(target)
+
+        while in_flight:
+            done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+            for future in done:
+                task, target = in_flight.pop(future)
+                try:
+                    serialized = future.result()
+                except Exception as exc:
+                    failure = RuntimeError(
+                        f"Generation failed on {target.name} ({target.model}) "
+                        f"for input line {task.line_number}: {exc}"
+                    )
+                    if first_failure is None or task.sequence_index < first_failure[0]:
+                        first_failure = (task.sequence_index, failure)
+                else:
+                    generated_rows[task.sequence_index] = serialized
+                    processed_this_run += 1
+                    log_progress(
+                        processed_this_run=processed_this_run,
+                        already_resolved_rows=audit.reusable_count,
+                        total_rows=input_data.total_rows,
+                        line_number=task.line_number,
+                        log_every=settings.log_every,
+                    )
+                    if first_failure is None:
+                        submit_next_task(target)
+
+        if first_failure is not None:
+            raise first_failure[1]
+
+    write_reconciled_output(
+        settings.output_file,
+        input_data.rows,
+        audit.reusable_rows,
+        generated_rows,
+    )
+    log(
+        f"Wrote {input_data.total_rows} row(s) to {settings.output_file}. "
+        f"Reused {audit.reusable_count} existing row(s); "
+        f"generated {len(generated_rows)} missing row(s)."
+    )
 
 
 def run_generation(
     settings: Settings, start_line: int, limit: int | None, overwrite_output: bool
 ) -> None:
-    summary = validate_input_file(settings.input_file)
-    skip_rows = prepare_resume_offset(settings, overwrite_output, start_line)
-    if skip_rows > summary.total_rows:
+    input_data = load_input_data(settings.input_file)
+    plan = prepare_generation_plan(
+        settings=settings,
+        input_data=input_data,
+        overwrite_output=overwrite_output,
+        start_line=start_line,
+        limit=limit,
+    )
+    if plan.skip_rows > input_data.total_rows:
         fail(
-            f"Resume/start offset ({skip_rows}) is beyond the end of {settings.input_file} "
-            f"which has {summary.total_rows} rows."
+            f"Resume/start offset ({plan.skip_rows}) is beyond the end of {settings.input_file} "
+            f"which has {input_data.total_rows} rows."
         )
+
+    if plan.rewrite_output:
+        if plan.audit is None:
+            fail("Internal error: rewrite mode requires an output audit.")
+        run_rewrite_generation(settings, input_data, plan.audit)
+        return
 
     mode = "w" if overwrite_output or not settings.output_file.exists() else "a"
     settings.output_file.parent.mkdir(parents=True, exist_ok=True)
-    tasks = build_generation_tasks(settings.input_file, skip_rows, limit)
+    tasks = build_generation_tasks(input_data.rows, plan.skip_rows, limit)
     if not tasks:
         log(
             f"Wrote 0 row(s) to {settings.output_file}. "
-            f"Total input rows: {summary.total_rows}."
+            f"Total input rows: {input_data.total_rows}."
         )
         return
 
@@ -1056,7 +1406,7 @@ def run_generation(
         in_flight: dict[Future[str], tuple[GenerationTask, APITarget]] = {}
         buffered_rows: dict[int, tuple[int, str]] = {}
         next_submit_index = 0
-        next_write_index = 0
+        next_write_index = plan.skip_rows
         first_failure: tuple[int, RuntimeError] | None = None
 
         def submit_next_task(target: APITarget) -> None:
@@ -1098,8 +1448,8 @@ def run_generation(
                 processed_this_run += 1
                 log_progress(
                     processed_this_run=processed_this_run,
-                    skip_rows=skip_rows,
-                    summary=summary,
+                    already_resolved_rows=plan.skip_rows,
+                    total_rows=input_data.total_rows,
                     line_number=line_number,
                     log_every=settings.log_every,
                 )
@@ -1113,7 +1463,7 @@ def run_generation(
 
     log(
         f"Wrote {processed_this_run} row(s) to {settings.output_file}. "
-        f"Total input rows: {summary.total_rows}."
+        f"Total input rows: {input_data.total_rows}."
     )
 
 
