@@ -26,18 +26,28 @@ You must return exactly one object shaped like:
 {"etymology":{"type":"ideographic"|"pictographic"|"pictophonetic", ...}}
 
 Rules:
-- If the input already contains an etymology object, treat its known fields as the source of truth.
+- If the input already contains an etymology object, treat its known fields as the source of truth
+  UNLESS a Simplified character's historical component does not match what is visually drawn.
 - Always return an etymology object that includes an "ai" field.
 - For type "pictophonetic", include exactly these keys:
   "type", "phonetic", "semantic", "hint", "ai"
+  where "phonetic" and "semantic" are each either a single Hanzi character visibly present in the
+  character (or standard radical variant) or null — NEVER English prose or parenthetical pinyin.
 - For type "ideographic" or "pictographic", include exactly these keys:
   "type", "hint", "ai"
 - Use null for unknown pictophonetic fields instead of inventing certainty.
-- Keep "ai" concise, learner-friendly, and plain English.
+- Keep "ai" concise (maximum 360 characters, 1-2 short sentences), learner-friendly, and plain English.
+- Never assume the learner knows Traditional Chinese or ancient seal/oracle-bone script:
+  always ground "ai" in the components visibly drawn in the character first. When a Simplified
+  component replaced a Traditional component (for example 练 visually shows 纟 + 东, simplified from
+  traditional 練 糹 + 柬; or 权/欢/鸡 use 又 in place of a complex phonetic), state the visible
+  components first and briefly explain the simplification in plain English.
 - In "ai", explicitly mention the actual Chinese character and relevant components
-  or radicals (for example 齒, 吾, 扌), not only English glosses.
-- When useful, pair the Hanzi with a short English gloss, but keep the Chinese
-  characters themselves visible in the explanation.
+  or radicals (for example 齒, 吾, 扌, 讠), not only English glosses.
+- For radicals and components, pair the Hanzi with its tone-marked Pinyin whenever
+  possible (for example 讠 (yán), 扌 (shǒu), 氵 (shuǐ)) instead of writing
+  English-only parentheticals like 讠 (speech). Explain meanings in plain English
+  prose when helpful, while keeping both the Hanzi and Pinyin visible.
 - "ai" should explain how the character form works, not just restate the definition.
 """
 
@@ -55,11 +65,13 @@ class StrictModel(BaseModel):
 class InputIdeographicEtymology(StrictModel):
     type: Literal["ideographic"]
     hint: str
+    ai: str | None = None
 
 
 class InputPictographicEtymology(StrictModel):
     type: Literal["pictographic"]
     hint: str
+    ai: str | None = None
 
 
 class InputPictophoneticEtymology(StrictModel):
@@ -67,6 +79,7 @@ class InputPictophoneticEtymology(StrictModel):
     phonetic: str | None = None
     semantic: str | None = None
     hint: str | None = None
+    ai: str | None = None
 
 
 InputEtymology = Annotated[
@@ -90,7 +103,7 @@ class OutputIdeographicEtymology(StrictModel):
         value = value.strip()
         if not value:
             raise ValueError("ai must not be empty")
-        if len(value) > 320:
+        if len(value) > 450:
             raise ValueError("ai must stay concise")
         return value
 
@@ -106,7 +119,7 @@ class OutputPictographicEtymology(StrictModel):
         value = value.strip()
         if not value:
             raise ValueError("ai must not be empty")
-        if len(value) > 320:
+        if len(value) > 450:
             raise ValueError("ai must stay concise")
         return value
 
@@ -124,7 +137,7 @@ class OutputPictophoneticEtymology(StrictModel):
         value = value.strip()
         if not value:
             raise ValueError("ai must not be empty")
-        if len(value) > 320:
+        if len(value) > 450:
             raise ValueError("ai must stay concise")
         return value
 
@@ -259,6 +272,7 @@ class GenerationTask:
     sequence_index: int
     line_number: int
     entry: InputDictionaryEntry
+    pinyin_by_character: dict[str, list[str]] | None = None
 
 
 def parse_optional_json_object(raw_value: str, setting_name: str) -> dict[str, Any]:
@@ -914,9 +928,17 @@ def post_chat_completion(
             )
             time.sleep(retry_delay)
         except URLError as exc:
-            raise RuntimeError(
-                f"Could not reach {target.endpoint}: {exc.reason}"
-            ) from exc
+            if attempt_index == retry_count:
+                raise RuntimeError(
+                    f"Could not reach {target.endpoint}: {exc.reason}"
+                ) from exc
+            retry_delay = TRANSIENT_API_RETRY_DELAYS_SECONDS[attempt_index]
+            log(
+                f"Connection error to {target.endpoint}: {exc.reason}. "
+                f"Retrying in {format_retry_delay(retry_delay)} "
+                f"(retry {attempt_index + 1}/{retry_count})."
+            )
+            time.sleep(retry_delay)
 
     try:
         return json.loads(raw_response)
@@ -927,18 +949,61 @@ def post_chat_completion(
         ) from exc
 
 
-def build_user_prompt(entry: InputDictionaryEntry) -> str:
+def collect_reference_component_pinyin(
+    entry: InputDictionaryEntry,
+    pinyin_by_character: dict[str, list[str]] | None,
+) -> dict[str, list[str]]:
+    if not pinyin_by_character:
+        return {}
+
+    candidates: list[str] = []
+    if entry.radical:
+        candidates.append(entry.radical)
+    if isinstance(entry.etymology, InputPictophoneticEtymology):
+        if entry.etymology.semantic:
+            candidates.append(entry.etymology.semantic)
+        if entry.etymology.phonetic:
+            candidates.append(entry.etymology.phonetic)
+    for ch in entry.decomposition:
+        cp = ord(ch)
+        if 0x2FF0 <= cp <= 0x2FFB or ch in {"?", "？", entry.character}:
+            continue
+        candidates.append(ch)
+
+    refs: dict[str, list[str]] = {}
+    for symbol in candidates:
+        symbol = symbol.strip()
+        if not symbol or symbol in refs:
+            continue
+        readings = [p.strip() for p in pinyin_by_character.get(symbol, []) if p.strip()]
+        if readings:
+            refs[symbol] = readings
+    return refs
+
+
+def build_user_prompt(
+    entry: InputDictionaryEntry,
+    pinyin_by_character: dict[str, list[str]] | None = None,
+) -> str:
     serialized_entry = json.dumps(
         canonical_input_record(entry),
         ensure_ascii=False,
         separators=(",", ":"),
     )
+    refs = collect_reference_component_pinyin(entry, pinyin_by_character)
+    ref_block = ""
+    if refs:
+        formatted = ", ".join(f"{sym}: {'/'.join(readings)}" for sym, readings in refs.items())
+        ref_block = f"\nReference Pinyin for radical/components: {formatted}\n"
     return (
         "Create or repair the `etymology` object for this dictionary entry.\n"
         "Return only JSON as {\"etymology\": ...}.\n"
         "If the entry already has etymology fields, preserve them unless they are missing.\n"
+        "In `ai`, pair radicals and components with their tone-marked Pinyin whenever possible "
+        "(for example 讠 (yán) instead of 讠 (speech)).\n"
         "Use cautious wording in `ai` when the structure is uncertain.\n"
-        "Keep `ai` to one or two short sentences.\n\n"
+        "Keep `ai` to one or two short sentences (maximum 300 characters).\n"
+        f"{ref_block}\n"
         f"Entry:\n{serialized_entry}"
     )
 
@@ -1022,11 +1087,15 @@ def type_to_output_model(
 
 
 def generate_etymology(
-    settings: Settings, target: APITarget, line_number: int, entry: InputDictionaryEntry
+    settings: Settings,
+    target: APITarget,
+    line_number: int,
+    entry: InputDictionaryEntry,
+    pinyin_by_character: dict[str, list[str]] | None = None,
 ) -> OutputEtymology:
     messages: list[dict[str, str]] = [
         {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": build_user_prompt(entry)},
+        {"role": "user", "content": build_user_prompt(entry, pinyin_by_character)},
     ]
 
     last_error: Exception | None = None
@@ -1073,9 +1142,19 @@ def generate_etymology(
     )
 
 
+def build_pinyin_lookup(input_rows: Sequence[InputRow]) -> dict[str, list[str]]:
+    lookup: dict[str, list[str]] = {}
+    for row in input_rows:
+        readings = [p.strip() for p in row.entry.pinyin if p.strip()]
+        if readings:
+            lookup[row.entry.character] = readings
+    return lookup
+
+
 def build_generation_tasks(
     input_rows: Sequence[InputRow], skip_rows: int, limit: int | None
 ) -> list[GenerationTask]:
+    pinyin_lookup = build_pinyin_lookup(input_rows)
     tasks: list[GenerationTask] = []
     for input_row in input_rows[skip_rows:]:
         if limit is not None and len(tasks) >= limit:
@@ -1085,6 +1164,7 @@ def build_generation_tasks(
                 sequence_index=input_row.sequence_index,
                 line_number=input_row.line_number,
                 entry=input_row.entry,
+                pinyin_by_character=pinyin_lookup,
             )
         )
 
@@ -1092,9 +1172,20 @@ def build_generation_tasks(
 
 
 def generate_output_row(
-    settings: Settings, target: APITarget, task: GenerationTask
+    settings: Settings,
+    target: APITarget,
+    task: GenerationTask,
+    pinyin_by_character: dict[str, list[str]] | None = None,
 ) -> str:
-    etymology = generate_etymology(settings, target, task.line_number, task.entry)
+    etymology = generate_etymology(
+        settings,
+        target,
+        task.line_number,
+        task.entry,
+        pinyin_by_character
+        if pinyin_by_character is not None
+        else task.pinyin_by_character,
+    )
     serialized = serialize_output_record(task.entry, etymology)
     OutputDictionaryEntry.model_validate_json(serialized)
     if settings.sleep_seconds > 0:
@@ -1248,11 +1339,13 @@ def prepare_generation_plan(
 def build_missing_generation_tasks(
     input_rows: Sequence[InputRow], missing_sequence_indices: Sequence[int]
 ) -> list[GenerationTask]:
+    pinyin_lookup = build_pinyin_lookup(input_rows)
     return [
         GenerationTask(
             sequence_index=input_rows[index].sequence_index,
             line_number=input_rows[index].line_number,
             entry=input_rows[index].entry,
+            pinyin_by_character=pinyin_lookup,
         )
         for index in missing_sequence_indices
     ]
