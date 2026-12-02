@@ -43,6 +43,7 @@ from urllib.request import Request, urlopen
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 import dictionary_ai
+from normalize_classroom_radicals import normalize_row_classroom_radicals
 
 IDS_ARITY: dict[str, int] = {
     "⿰": 2,
@@ -642,7 +643,7 @@ Strict Rules:
    - For `"ideographic"` or `"pictographic"`: exact keys `"type"`, `"hint"`, `"ai"`.
 3. `etymology.ai`:
    - Maximum 420 characters (2–3 crisp, plain-English sentences; be concise!).
-   - ALWAYS start from the components VISUALLY drawn in the modern Simplified character, pairing Hanzi with tone-marked Pinyin (e.g. 纟 (sī), 东 (dōng), 灬 (huǒ), 土 (tǔ)).
+   - ALWAYS start from the components VISUALLY drawn in the modern Simplified character, pairing Hanzi with tone-marked Spoken Mandarin / classroom Pinyin (e.g. 纟 (jiǎo sī páng), 东 (dōng), 灬 (sì diǎn dǐ), 辶 (zǒu zhī dǐ), 宀 (bǎo gài tóu), 疒 (bìng zì páng), 土 (tǔ)). NEVER use archaic Kangxi readings like chuò, mián, mì, nè, pū, chì, gǔn, or jué for bound radicals/strokes!
    - If the character is simplified from a Traditional form whose original component differs (e.g. 練 糹+柬 -> 练 纟+东; 權 -> 权; 場 -> 场), explicitly explain that Traditional→Simplified replacement in plain English so a learner with zero historical background immediately understands why the character looks the way it does.
 """
 
@@ -932,6 +933,7 @@ def repair_one_character(
             }
             # Final strict validation against dictionary_ai schema!
             dictionary_ai.OutputDictionaryEntry.model_validate(updated_row)
+            updated_row, _ = normalize_row_classroom_radicals(updated_row)
             return updated_row
         except (ValidationError, ValueError) as exc:
             last_err = exc

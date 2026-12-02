@@ -44,10 +44,12 @@ Rules:
   components first and briefly explain the simplification in plain English.
 - In "ai", explicitly mention the actual Chinese character and relevant components
   or radicals (for example 齒, 吾, 扌, 讠), not only English glosses.
-- For radicals and components, pair the Hanzi with its tone-marked Pinyin whenever
-  possible (for example 讠 (yán), 扌 (shǒu), 氵 (shuǐ)) instead of writing
-  English-only parentheticals like 讠 (speech). Explain meanings in plain English
-  prose when helpful, while keeping both the Hanzi and Pinyin visible.
+- For radicals and components, pair the Hanzi with its Spoken Mandarin / classroom
+  Pinyin name whenever possible (for example 讠 (yán zì páng), 扌 (tí shǒu páng),
+  氵 (sān diǎn shuǐ), 辶 (zǒu zhī dǐ), 宀 (bǎo gài tóu), 疒 (bìng zì páng)) — NEVER
+  use archaic Kangxi readings like chuò, mián, mì, nè, pū, chì, gǔn, or jué — instead
+  of writing English-only parentheticals like 讠 (speech). Explain meanings in plain
+  English prose when helpful, while keeping both the Hanzi and spoken Pinyin visible.
 - "ai" should explain how the character form works, not just restate the definition.
 """
 
